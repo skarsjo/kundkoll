@@ -85,6 +85,34 @@ actor Sammanfattare {
     static let maxTecken = 52_000
 
     func skriv(för inspelning: Inspelning, kund: String) async throws -> Mötessammanfattning {
+        let uppdrag = Self.uppdrag(för: inspelning, kund: kund)
+        let val = await chatt.modellval
+        if let ollama = Self.ollamaAdress(för: val) {
+            var svar = try await Self.frågaOllama(uppdrag, modell: val.modell, adress: ollama)
+            // Kapat mitt i: ett nytt försök med annat frö går oftast hela
+            // vägen. Först därefter räddas det som finns.
+            if svar.avklippt, Self.tolka(svar.text) == nil {
+                svar = try await Self.frågaOllama(uppdrag, modell: val.modell, adress: ollama,
+                                                 frö: Int.random(in: 1...999_999))
+            }
+            return try Self.tolka(svar)
+        }
+        let text = try await chatt.fråga(uppdrag, om: kund, projekt: inspelning.projekt,
+                                         träffar: [], historik: []).text
+        return try Self.tolka(Ollamasvar(text: text, avklippt: false))
+    }
+
+    /// Hur många punkter som får plats i varje lista, och hur långa de får
+    /// vara. Ett långt möte med många talare fick qwen3 att skriva lista
+    /// efter lista tills svarsutrymmet tog slut, och då fanns ingen
+    /// sammanfattning alls. Taken står både i uppdraget och i schemat, som
+    /// Ollama håller modellen till.
+    enum Tak {
+        static let beslut = 10, åtaganden = 12, öppet = 10
+        static let kärna = 600, punkt = 200, namn = 60
+    }
+
+    static func uppdrag(för inspelning: Inspelning, kund: String) -> String {
         let rader = inspelning.yttranden.map { y in
             "[\(y.tidsstämpel)] \(y.etikett(inspelning.röstnamn, enspårig: inspelning.enspårig)): \(y.text)"
         }
@@ -101,7 +129,7 @@ actor Sammanfattare {
             f.locale = Locale(identifier: "en_US_POSIX")
             return f.string(from: inspelning.inledd)
         }()
-        let uppdrag = """
+        return """
         Här är transkriptet från ett möte med kunden \(kund), hållet \(dag).
 
         Sammanfatta det som JSON med exakt dessa fält:
@@ -120,23 +148,32 @@ actor Sammanfattare {
 
         Ta bara med sådant som verkligen sades. Hellre en tom lista än ett
         påhittat beslut. Skriv på svenska, kort och konkret, utan artigheter.
-        Svara med enbart JSON.
+        Högst \(Tak.beslut) beslut, \(Tak.åtaganden) åtaganden och \(Tak.öppet) \
+        öppna frågor — de viktigaste, en gång var. Svara med enbart JSON.
 
         Transkript:
         \(text)
         """
-
-        let val = await chatt.modellval
-        let svarstext: String
-        if let ollama = Self.ollamaAdress(för: val) {
-            svarstext = try await Self.frågaOllama(uppdrag, modell: val.modell, adress: ollama)
-        } else {
-            svarstext = try await chatt.fråga(uppdrag, om: kund, projekt: inspelning.projekt,
-                                              träffar: [], historik: []).text
-        }
-        guard let tolkad = Self.tolka(svarstext) else { throw Fel.otolkbart(svarstext) }
-        return tolkad
     }
+
+    /// Tolkar svaret, eller säger varför det inte gick. Ett svar som tog
+    /// slut på utrymmet kan ändå bära en hel sammanfattning, följd av
+    /// blanktecken — den tas till vara som den är. En sammanfattning som
+    /// kapades mitt i räddas fram till sista hela punkten, men säger det:
+    /// en tom lista beslut får inte se ut som att inget beslutades.
+    static func tolka(_ svar: Ollamasvar) throws -> Mötessammanfattning {
+        if let s = tolka(svar.text) { return s }
+        if svar.avklippt {
+            if let räddad = räddaAvklippt(svar.text), var s = tolka(räddad) {
+                s.kärna = [s.kärna, kapadNot].filter { !$0.isEmpty }.joined(separator: " ")
+                return s
+            }
+            throw Fel.avklippt
+        }
+        throw Fel.otolkbart(svar.text)
+    }
+
+    static let kapadNot = "(Svaret kapades — sammanfattningen kan vara ofullständig. Sammanfatta igen för ett nytt försök.)"
 
     // MARK: - Ollama direkt
 
@@ -173,30 +210,52 @@ actor Sammanfattare {
     /// Tokens som hålls fria för svaret.
     static let svarsutrymme = 4096
 
+    /// Ollama håller modellen till schemat medan den skriver, även
+    /// `maxItems` och `maxLength` (provat mot Ollama 0.40). Med taken ryms
+    /// också det längsta tillåtna svaret i `svarsutrymme`.
     static let schema: [String: Any] = {
-        let text: [String: Any] = ["type": "string"]
-        let kanskeText: [String: Any] = ["type": ["string", "null"]]
-        let lista: [String: Any] = ["type": "array", "items": text]
+        func text(_ max: Int) -> [String: Any] { ["type": "string", "maxLength": max] }
+        func kanskeText(_ max: Int) -> [String: Any] { ["type": ["string", "null"], "maxLength": max] }
+        func lista(_ max: Int) -> [String: Any] {
+            ["type": "array", "items": text(Tak.punkt), "maxItems": max]
+        }
         let åtagande: [String: Any] = [
             "type": "object",
-            "properties": ["vad": text, "vem": kanskeText,
-                           "när": kanskeText, "senast": kanskeText] as [String: Any],
+            "properties": ["vad": text(Tak.punkt), "vem": kanskeText(Tak.namn),
+                           "när": kanskeText(Tak.namn), "senast": kanskeText(10)] as [String: Any],
             "required": ["vad"],
         ]
         return [
             "type": "object",
             "properties": [
-                "kärna": text,
-                "beslut": lista,
-                "åtaganden": ["type": "array", "items": åtagande] as [String: Any],
-                "öppet": lista,
+                "kärna": text(Tak.kärna),
+                "beslut": lista(Tak.beslut),
+                "åtaganden": ["type": "array", "items": åtagande,
+                              "maxItems": Tak.åtaganden] as [String: Any],
+                "öppet": lista(Tak.öppet),
             ] as [String: Any],
             "required": ["kärna", "beslut", "åtaganden", "öppet"],
         ]
     }()
 
-    private static func frågaOllama(_ uppdrag: String, modell: String, adress: URL) async throws -> String {
-        let kropp: [String: Any] = [
+    /// Det som skickas till Ollama.
+    ///
+    /// Provtagningen följer Qwen3:s rekommendation för läget utan
+    /// tänkande. Den gamla temperaturen 0,2 låg nära girig avkodning, som
+    /// Qwen varnar för just därför att den fastnar i upprepningar.
+    /// presence_penalty, som Qwen också föreslår, verkar inte i Ollama
+    /// 0.40 för qwen3 — samma frö gav samma text med och utan — så taken i
+    /// schemat är det som håller svaret kort.
+    static func ollamakropp(uppdrag: String, modell: String, frö: Int? = nil) -> [String: Any] {
+        var val: [String: Any] = [
+            "num_ctx": fönster(för: uppdrag),
+            "num_predict": svarsutrymme,
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "top_k": 20,
+        ]
+        if let frö { val["seed"] = frö }
+        return [
             "model": modell,
             "messages": [
                 ["role": "system", "content":
@@ -206,16 +265,16 @@ actor Sammanfattare {
             "stream": false,
             "format": schema,
             "think": false,
-            "options": [
-                "num_ctx": fönster(för: uppdrag),
-                "num_predict": svarsutrymme,
-                "temperature": 0.2,
-            ] as [String: Any],
+            "options": val,
         ]
+    }
+
+    static func frågaOllama(_ uppdrag: String, modell: String, adress: URL,
+                            frö: Int? = nil) async throws -> Ollamasvar {
         var r = URLRequest(url: adress)
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        r.httpBody = try JSONSerialization.data(withJSONObject: kropp)
+        r.httpBody = try JSONSerialization.data(withJSONObject: ollamakropp(uppdrag: uppdrag, modell: modell, frö: frö))
         // Ett långt möte på en laptop kan ta ett par minuter.
         r.timeoutInterval = 600
 
@@ -231,21 +290,67 @@ actor Sammanfattare {
         return try svarstext(ur: data)
     }
 
-    /// Texten i Ollamas svar. Ett svar som tog slut på utrymmet är kapat
-    /// mitt i sin JSON och sägs som det, inte som ett tolkningsfel.
-    static func svarstext(ur data: Data) throws -> String {
+    /// Modellens svar, och om det tog slut på utrymmet.
+    struct Ollamasvar {
+        var text: String
+        var avklippt: Bool
+        var promptTokens: Int? = nil
+        var svarsTokens: Int? = nil
+    }
+
+    /// Texten i Ollamas svar. Att svaret tog slut på utrymmet avgör inte
+    /// ensamt: tidigare kastades då även en hel sammanfattning som följts
+    /// av blanktecken. `tolka(_:)` avgör.
+    static func svarstext(ur data: Data) throws -> Ollamasvar {
         struct Yttre: Decodable {
             struct M: Decodable { let content: String? }
             let message: M?
             let done_reason: String?
+            let prompt_eval_count: Int?
+            let eval_count: Int?
         }
         guard let yttre = try? JSONDecoder().decode(Yttre.self, from: data) else {
             throw Fel.otolkbart(String(data: data, encoding: .utf8) ?? "")
         }
         let text = yttre.message?.content ?? ""
-        if yttre.done_reason == "length" { throw Fel.avklippt }
-        guard !text.isEmpty else { throw Fel.otolkbart("") }
-        return text
+        let avklippt = yttre.done_reason == "length"
+        guard !text.isEmpty || avklippt else { throw Fel.otolkbart("") }
+        return Ollamasvar(text: text, avklippt: avklippt,
+                          promptTokens: yttre.prompt_eval_count, svarsTokens: yttre.eval_count)
+    }
+
+    /// Stänger en JSON som klipptes mitt i: allt efter sista hela värdet
+    /// skärs bort, och klamrarna som står öppna stängs. Ett halvskrivet
+    /// åtagande försvinner hellre än att hela sammanfattningen gör det.
+    static func räddaAvklippt(_ text: String) -> String? {
+        guard let start = text.firstIndex(of: "{") else { return nil }
+        var öppna: [Character] = []
+        var iSträng = false, escape = false
+        var senaste: (slut: String.Index, öppna: [Character])?
+        var i = start
+        while i < text.endIndex {
+            let c = text[i]
+            if iSträng {
+                if escape { escape = false }
+                else if c == "\\" { escape = true }
+                else if c == "\"" { iSträng = false }
+            } else {
+                switch c {
+                case "\"": iSträng = true
+                case "{", "[": öppna.append(c)
+                case "}", "]":
+                    guard !öppna.isEmpty else { return nil }
+                    öppna.removeLast()
+                    if öppna.isEmpty { return String(text[start...i]) }
+                case ",": senaste = (i, öppna)
+                default: break
+                }
+            }
+            i = text.index(after: i)
+        }
+        guard let senaste else { return nil }
+        let stängning = senaste.öppna.reversed().map { $0 == "{" ? "}" : "]" }.joined()
+        return String(text[start..<senaste.slut]) + stängning
     }
 
     /// Modeller lägger gärna JSON i en kodruta, eller skriver en rad före.
@@ -278,15 +383,22 @@ actor Sammanfattare {
             let öppet: [String]?
         }
         guard let rå = try? JSONDecoder().decode(Rå.self, from: Data(rent.utf8)) else { return nil }
+        // En modell som fastnat skriver samma punkt om och om igen.
+        var settaÅtaganden = Set<String>()
         return Mötessammanfattning(
             kärna: rå.kärna ?? "",
-            beslut: rå.beslut ?? [],
+            beslut: unika(rå.beslut ?? []),
             åtaganden: (rå.åtaganden ?? []).compactMap { å -> Mötessammanfattning.Åtagande? in
-                guard let vad = tomSomNil(å.vad) else { return nil }
+                guard let vad = tomSomNil(å.vad), settaÅtaganden.insert(vad).inserted else { return nil }
                 return Mötessammanfattning.Åtagande(vad: vad, vem: tomSomNil(å.vem), när: tomSomNil(å.när),
                       senast: Uppgift.dag(tomSomNil(å.senast)))
             },
-            öppet: rå.öppet ?? [])
+            öppet: unika(rå.öppet ?? []))
+    }
+
+    private static func unika(_ punkter: [String]) -> [String] {
+        var sedda = Set<String>()
+        return punkter.filter { sedda.insert($0).inserted }
     }
 
     private static func tomSomNil(_ s: String?) -> String? {

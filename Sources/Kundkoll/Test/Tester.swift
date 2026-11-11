@@ -707,11 +707,67 @@ enum Tester {
             Prov.kolla(Double(uppdrag.count) / 2.2 + Double(Sammanfattare.svarsutrymme) <= Double(ram),
                        "det kapade transkriptet ryms med svaret, även med 2,2 tecken per token")
             Prov.kolla(ram <= 32768, "och fönstret stannar vid 32 768")
-            let avklippt = #"{"message":{"content":"{\"kärna\":\"Mötet handl"},"done_reason":"length"}"#
-            do { _ = try Sammanfattare.svarstext(ur: Data(avklippt.utf8)); Prov.kolla(false, "ett kapat svar upptäcks") }
-            catch { Prov.kolla("\(error)" == "\(Sammanfattare.Fel.avklippt)", "ett kapat svar sägs som kapat, inte otolkbart") }
-            let helt = #"{"message":{"content":"{\"kärna\":\"k\"}"},"done_reason":"stop"}"#
-            Prov.lika(try? Sammanfattare.svarstext(ur: Data(helt.utf8)), #"{"kärna":"k"}"#, "ett helt svar släpps igenom")
+            // Ett svar som tog slut på utrymmet: Johans 70-minutersmöte gav
+            // «tog slut på utrymmet» trots att tänkandet var avstängt.
+            let felKind: (Sammanfattare.Ollamasvar) -> String = { svar in
+                do { _ = try Sammanfattare.tolka(svar); return "tolkad" } catch { return "\(error)" }
+            }
+            let ingenting = #"{"message":{"content":"{\"kärna\":\"Mötet handl"},"done_reason":"length"}"#
+            let tomt = try! Sammanfattare.svarstext(ur: Data(ingenting.utf8))
+            Prov.kolla(tomt.avklippt, "att svaret tog slut på utrymmet syns")
+            Prov.lika(felKind(tomt), "\(Sammanfattare.Fel.avklippt)", "utan något att rädda sägs det som kapat")
+            let helt = #"{"message":{"content":"{\"kärna\":\"k\"}"},"done_reason":"stop","prompt_eval_count":12,"eval_count":5}"#
+            let hel = try! Sammanfattare.svarstext(ur: Data(helt.utf8))
+            Prov.kolla(hel.text == #"{"kärna":"k"}"# && !hel.avklippt && hel.svarsTokens == 5,
+                       "ett helt svar släpps igenom med sina tokens")
+
+            let färdig = #"{"kärna":"Pilot","beslut":["Kör pilot"],"åtaganden":[],"öppet":[]}"#
+            let blankt = Sammanfattare.Ollamasvar(text: färdig + String(repeating: "\n", count: 3000), avklippt: true)
+            Prov.lika((try? Sammanfattare.tolka(blankt))?.beslut, ["Kör pilot"],
+                      "en hel sammanfattning följd av blanktecken tas till vara")
+            let mitti = #"{"kärna":"Pilot","beslut":["Kör pilot","Kör pilot"],"åtaganden":[{"vad":"Skicka offert","vem":"Mats"},{"vad":"Boka mö"#
+            let räddad = try? Sammanfattare.tolka(Sammanfattare.Ollamasvar(text: mitti, avklippt: true))
+            Prov.lika(räddad?.kärna, "Pilot " + Sammanfattare.kapadNot,
+                      "en sammanfattning kapad mitt i ett åtagande räddas, och säger att den är kapad")
+            Prov.lika((try? Sammanfattare.tolka(blankt))?.kärna, "Pilot", "en hel sammanfattning bär ingen sådan not")
+            // Blanktecken mitt i: schemat begränsar inte mellanrummen, så en
+            // flod kan komma inne i en lista.
+            let flod = #"{"kärna":"Pilot","beslut":["Kör pilot"],"åtaganden":[{"vad":"Ring"},"# + String(repeating: "\n ", count: 2000)
+            let ur = try? Sammanfattare.tolka(Sammanfattare.Ollamasvar(text: flod, avklippt: true))
+            Prov.kolla(ur?.åtaganden.map(\.vad) == ["Ring"] && ur?.kärna.hasSuffix(Sammanfattare.kapadNot) == true,
+                       "en blankteckenflod inne i en lista räddas och märks som kapad")
+            Prov.lika(räddad?.åtaganden.map(\.vad), ["Skicka offert"], "det halvskrivna åtagandet faller bort")
+            Prov.lika(räddad?.beslut, ["Kör pilot"], "och upprepade punkter tas bort")
+            Prov.lika(Sammanfattare.räddaAvklippt(#"{"a":"x, y"#), nil, "ett komma inne i en sträng är ingen gräns")
+            Prov.lika(Sammanfattare.räddaAvklippt(#"{"a":"\"x\",","b":"y"#), #"{"a":"\"x\","}"#,
+                      "citattecken med omvänt snedstreck räknas rätt")
+            Prov.lika(felKind(Sammanfattare.Ollamasvar(text: "Jag kan inte", avklippt: false)),
+                      "\(Sammanfattare.Fel.otolkbart("Jag kan inte"))", "fritext utan klippning är otolkbar")
+
+            // Det som skickas: taken och provtagningen som håller qwen3 ur upprepningar.
+            let kropp = Sammanfattare.ollamakropp(uppdrag: "x", modell: "qwen3:8b")
+            let val = kropp["options"] as? [String: Any]
+            Prov.lika(kropp["think"] as? Bool, false, "tänkandet är avstängt")
+            Prov.lika(val?["temperature"] as? Double, 0.7, "temperaturen följer Qwen3 utan tänkande")
+            Prov.lika(val?["seed"] as? Int, nil, "inget frö i första försöket")
+            Prov.lika((Sammanfattare.ollamakropp(uppdrag: "x", modell: "m", frö: 7)["options"] as? [String: Any])?["seed"] as? Int,
+                      7, "omförsöket får ett eget frö")
+            let egenskaper = (kropp["format"] as? [String: Any])?["properties"] as? [String: Any]
+            Prov.lika((egenskaper?["åtaganden"] as? [String: Any])?["maxItems"] as? Int,
+                      Sammanfattare.Tak.åtaganden, "schemat sätter tak för åtagandena")
+            Prov.lika((egenskaper?["kärna"] as? [String: Any])?["maxLength"] as? Int,
+                      Sammanfattare.Tak.kärna, "och för kärnans längd")
+            // Det längsta svaret schemat tillåter ska rymmas i svarsutrymmet,
+            // räknat med tre tecken per token för svensk prosa och JSON.
+            typealias T = Sammanfattare.Tak
+            let längsta = T.kärna + (T.beslut + T.öppet) * (T.punkt + 8)
+                + T.åtaganden * (T.punkt + 2 * T.namn + 10 + 50)
+            Prov.kolla(längsta / 3 < Sammanfattare.svarsutrymme,
+                       "det längsta tillåtna svaret ryms i svarsutrymmet (\(längsta / 3) tokens)")
+            let uppdragstext = Sammanfattare.uppdrag(
+                för: Inspelning(titel: "t", inledd: Date(), längd: 1, kund: "K", projekt: nil,
+                                mikrofon: nil, liveYttranden: [], arkivYttranden: nil), kund: "K")
+            Prov.kolla(uppdragstext.contains("Högst \(T.beslut) beslut"), "taken står i uppdraget")
             Prov.kolla(Sammanfattare.Fel.otolkbart("Jag kan inte").errorDescription?.contains("Jag kan inte") == true,
                        "tolkningsfelet visar vad modellen svarade")
             Prov.lika(Sammanfattare.fönster(för: "kort"), 8192, "men aldrig mindre än 8192")

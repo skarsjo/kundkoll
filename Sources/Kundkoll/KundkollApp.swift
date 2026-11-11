@@ -91,6 +91,16 @@ struct Ingång {
             }
             exit(kod ?? 1)
         }
+        if let i = CommandLine.arguments.firstIndex(of: "--prov-sammanfattning"),
+           i + 1 < CommandLine.arguments.count {
+            let mapp = URL(fileURLWithPath: CommandLine.arguments[i + 1])
+            nonisolated(unsafe) var kod: Int32? = nil
+            Task { @MainActor in kod = await Sammanfattningsprov.kör(mapp: mapp) }
+            while kod == nil {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
+            }
+            exit(kod ?? 1)
+        }
         if CommandLine.arguments.contains("--prov-datum") {
             let sem = DispatchSemaphore(value: 0)
             nonisolated(unsafe) var kod: Int32 = 1
