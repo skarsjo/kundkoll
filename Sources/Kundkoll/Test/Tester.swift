@@ -1382,6 +1382,72 @@ enum Tester {
                       "utan segment blir det inga grupper")
         }
 
+        do {   // vad Pythonsidan lämnar efter sig
+            let varning = "Warning: You are sending unauthenticated requests to the HF Hub. "
+                + "Please set a HF_TOKEN to enable higher rate limits and faster downloads."
+            func utfall(_ ut: String, _ fel: String = "", kod: Int32 = 0,
+                        signal: Int32? = nil) -> Underprocess.Utfall {
+                Underprocess.Utfall(kod: kod, ut: Data(ut.utf8), fel: Data(fel.utf8), signal: signal)
+            }
+            func meddelande(_ u: Underprocess.Utfall) -> String {
+                do { _ = try Röstanalys.tolka(u); return "" } catch { return error.localizedDescription }
+            }
+
+            let dödad = meddelande(utfall("", varning, kod: 9, signal: 9))
+            Prov.kolla(dödad.contains("signal 9") && dödad.contains("minnet"),
+                       "en dödad process säger det, inte varningen: \(dödad)")
+            Prov.kolla(!dödad.contains("HF_TOKEN"), "HF-varningen är brus och visas inte")
+
+            let kod1 = meddelande(utfall("", varning + "\nRuntimeError: MPS backend out of memory", kod: 1))
+            Prov.kolla(kod1.contains("kod 1") && kod1.contains("MPS backend"),
+                       "avslutskoden och det riktiga felet syns: \(kod1)")
+
+            let tyst = meddelande(utfall("", varning))
+            Prov.kolla(tyst.contains("utan att svara"), "ett tomt svar säger att inget kom: \(tyst)")
+
+            let skräp = utfall("laddar något\n{\"segment\": [{\"start\": 1, \"slut\": 2, \"talare\": \"A\"}]}\n")
+            Prov.lika((try? Röstanalys.tolka(skräp))?.segment?.count, 1,
+                      "svaret på sista raden tolkas även om något skrevs före")
+
+            let pythonfel = meddelande(utfall("{\"fel\": \"saknar pyannote: x\"}\n", varning, kod: 1))
+            Prov.kolla(pythonfel.contains("saknar pyannote"), "skriptets eget fel går före allt annat")
+
+            Prov.kolla(Röstanalys.ärBrus("  warnings.warn("), "warnings.warn-raden är brus")
+            Prov.kolla(!Röstanalys.ärBrus("Traceback (most recent call last):"), "en traceback är inte brus")
+
+            // Skriptet självt: allt annat än svaret ska bort från stdout. Kräver
+            // ingen torch — felen i början av main räcker.
+            let skript = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appending(path: "scripts/rostanalys.py")
+            if FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"),
+               FileManager.default.fileExists(atPath: skript.path) {
+                func körSkript(_ indata: String) -> String {
+                    let p = Process()
+                    p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                    // Laddar skriptet utan att köra main, skriver som ett
+                    // pratsamt bibliotek skulle och kör sedan main.
+                    p.arguments = ["-c", "import runpy; "
+                                   + "g = runpy.run_path('\(skript.path)', run_name='rostanalys'); "
+                                   + "print('brus från ett bibliotek'); g['main']()"]
+                    let in_ = Pipe(), ut = Pipe()
+                    p.standardInput = in_; p.standardOutput = ut
+                    p.standardError = FileHandle.nullDevice
+                    try? p.run()
+                    in_.fileHandleForWriting.write(Data(indata.utf8))
+                    try? in_.fileHandleForWriting.close()
+                    let data = ut.fileHandleForReading.readDataToEndOfFile()
+                    p.waitUntilExit()
+                    return String(data: data, encoding: .utf8) ?? ""
+                }
+                let utanWav = körSkript("{\"läge\": \"diarisera\"}")
+                Prov.lika(utanWav, "{\"fel\": \"ingen wav angiven\"}\n",
+                          "bara svaret når stdout, och skriptets fel kommer som JSON")
+                let tomt = körSkript("{\"wav\": \"x\", \"turer\": []}")
+                let tolkat = try? Röstanalys.tolka(utfall(tomt))
+                Prov.kolla(tolkat?.avtryck?.isEmpty == true, "och svaret går att tolka: \(tomt)")
+            }
+        }
+
         do {   // etiketter och lagring
             var y1 = Yttrande(röst: .motpart, text: "hej", start: 0, slut: 2)
             y1.röstgrupp = 0

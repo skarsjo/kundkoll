@@ -100,7 +100,7 @@ actor Röstanalys {
     // MARK: - Avtryck
 
     /// Vad Pythonsidan kan svara.
-    private struct Svar: Decodable {
+    struct Svar: Decodable {
         struct A: Decodable { let start: Double; let slut: Double; let vektor: [Float] }
         struct S: Decodable { let start: Double; let slut: Double; let talare: String }
         let avtryck: [A]?
@@ -119,13 +119,54 @@ actor Röstanalys {
         // Felutskriften följer med: en trasig venv eller en saknad modell
         // förklarade sig tidigare i /dev/null.
         let utfall = try await Underprocess.kör(p, indata: indata, tidsgräns: 30 * 60)
+        return try Self.tolka(utfall)
+    }
 
-        guard let svar = try? JSONDecoder().decode(Svar.self, from: utfall.ut) else {
-            let orsak = utfall.felsvans()
-            throw orsak.isEmpty ? Fel.otolkbartSvar : Fel.frånPython(orsak)
+    /// Tolkar vad Pythonsidan lämnade efter sig.
+    ///
+    /// Svaret står på sista raden; skulle något bibliotek ändå ha skrivit
+    /// före det ska svaret inte gå förlorat. Finns inget svar alls dog
+    /// processen innan den hann svara, och då är det avslutet som är felet —
+    /// inte varningarna som råkade stå på stderr. En sådan varning (om en
+    /// saknad HF_TOKEN) visades tidigare som om den vore orsaken.
+    static func tolka(_ utfall: Underprocess.Utfall) throws -> Svar {
+        let rader = utfall.uttext.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let svar = (try? JSONDecoder().decode(Svar.self, from: utfall.ut))
+            ?? rader.last.flatMap { try? JSONDecoder().decode(Svar.self, from: Data($0.utf8)) }
+        if let svar {
+            if let fel = svar.fel { throw Fel.frånPython(fel) }
+            return svar
         }
-        if let fel = svar.fel { throw Fel.frånPython(fel) }
-        return svar
+
+        var delar: [String] = []
+        if let s = utfall.signal {
+            delar.append("processen dödades av signal \(s)"
+                + (s == 9 ? " — troligen tog minnet slut" : s == 15 ? " — den avslutades utifrån" : ""))
+        } else if utfall.kod != 0 {
+            delar.append("processen avslutades med kod \(utfall.kod) utan att svara")
+        } else {
+            delar.append("processen avslutades utan att svara")
+        }
+        if let första = rader.first {
+            delar.append("den skrev «\(första.prefix(160))»")
+        }
+        let felrader = utfall.feltext.split(whereSeparator: \.isNewline)
+            .map(String.init).filter { !Self.ärBrus($0) }
+        let svans = felrader.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !svans.isEmpty {
+            delar.append(svans.count <= 600 ? svans : "…" + String(svans.suffix(600)))
+        }
+        throw Fel.frånPython(delar.joined(separator: ": "))
+    }
+
+    /// Varningar som Pythonbiblioteken skriver ut även när allt går bra.
+    static func ärBrus(_ rad: String) -> Bool {
+        let r = rad.trimmingCharacters(in: .whitespaces)
+        return r.isEmpty
+            || r.contains("HF_TOKEN")
+            || r.hasPrefix("warnings.warn(")
+            || ["UserWarning", "FutureWarning", "DeprecationWarning"].contains { r.contains($0 + ":") }
     }
 
     /// Hämtar ett röstavtryck per tur.

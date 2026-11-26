@@ -23,16 +23,40 @@ igen samma person mellan olika samtal.
 Körs med Pythonmiljön i ~/Projekt/transcriber/venv, som har både pyannote och
 speechbrain. Sökvägen kommer från Swift-sidan.
 """
+import faulthandler
 import json
 import os
 import sys
 import warnings
+from pathlib import Path
 
 warnings.filterwarnings("ignore")
 
+# En krasch i maskinkod (MPS, torch) dör annars utan ett ord: då står bara
+# det som råkade skrivas före på stderr, och appen visade en ofarlig varning
+# som om den vore felet.
+faulthandler.enable()
+
+# Svaret är det enda som får gå till stdout. Bibliotek som skriver ut saker —
+# från Python eller från C — hamnar på stderr, så att svaret alltid går att
+# tolka.
+_SVAR = os.fdopen(os.dup(1), "w")
+os.dup2(2, 1)
+sys.stdout = sys.stderr
+
+# speechbrains ECAPA-modell, som hämtas första gången.
+MODELLFILER = ["hyperparams.yaml", "embedding_model.ckpt",
+               "mean_var_norm_emb.ckpt", "label_encoder.txt"]
+ECAPA = Path.home() / ".cache" / "speechbrain" / "spkrec-ecapa-voxceleb"
+
+
+def svara(svar):
+    _SVAR.write(json.dumps(svar, allow_nan=False) + "\n")
+    _SVAR.flush()
+
 
 def fel(text):
-    print(json.dumps({"fel": text}), flush=True)
+    svara({"fel": text})
     sys.exit(1)
 
 
@@ -64,8 +88,16 @@ def main():
     if not wav:
         fel("ingen wav angiven")
     if lage == "avtryck" and not turer:
-        print(json.dumps({"dim": 0, "avtryck": []}), flush=True)
+        svara({"dim": 0, "avtryck": []})
         return
+
+    # Offline innan huggingface_hub importeras: biblioteket läser variabeln
+    # en gång, vid importen. Satt senare — som tidigare, inne i diarisera —
+    # gick varje körning ändå mot nätet, för pyannotes del mot en modell som
+    # kräver konto. Bara när modellfilerna redan finns; första gången måste
+    # de hämtas.
+    if all((ECAPA / namn).exists() for namn in MODELLFILER):
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
     try:
         import numpy as np
@@ -104,11 +136,7 @@ def main():
     except Exception as e:
         fel(f"saknar huggingface_hub: {e}")
 
-    from pathlib import Path
-
-    MODELLFILER = ["hyperparams.yaml", "embedding_model.ckpt",
-                   "mean_var_norm_emb.ckpt", "label_encoder.txt"]
-    cache = Path.home() / ".cache" / "speechbrain" / "spkrec-ecapa-voxceleb"
+    cache = ECAPA
     try:
         cache.mkdir(parents=True, exist_ok=True)
         for namn in MODELLFILER:
@@ -151,18 +179,17 @@ def main():
         with torch.no_grad():
             v = modell.encode_batch(klipp.unsqueeze(0)).squeeze().detach().cpu().numpy()
         norm = float(np.linalg.norm(v))
-        if norm == 0:
+        if norm == 0 or not np.isfinite(v).all():
             continue
         ut.append({"start": a, "slut": b, "vektor": (v / norm).astype(float).tolist()})
 
-    print(json.dumps({"dim": len(ut[0]["vektor"]) if ut else 0, "avtryck": ut}), flush=True)
+    svara({"dim": len(ut[0]["vektor"]) if ut else 0, "avtryck": ut})
 
 
 def diarisera(wav, begaran, torch):
     """Delar ljudet i talarsegment med pyannote."""
-    # Modellerna ligger i huggingface-cachen. Utan offline-läget vill
-    # pyannote hämta dem på nytt och kräver då ett konto.
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    # Modellerna ligger i huggingface-cachen; offline-läget sätts i main,
+    # före importerna.
     try:
         from pyannote.audio import Pipeline
     except Exception as e:
@@ -201,16 +228,26 @@ def diarisera(wav, begaran, torch):
     except Exception as e:
         fel(f"diariseringen misslyckades: {e}")
 
-    if hasattr(resultat, "serialize"):
-        rader = resultat.serialize().get("diarization", [])
-        segment = [{"start": float(r["start"]), "slut": float(r["end"]),
-                    "talare": str(r["speaker"])} for r in rader]
-    else:
-        segment = [{"start": float(t.start), "slut": float(t.end), "talare": str(s)}
-                   for t, _, s in resultat.itertracks(yield_label=True)]
+    try:
+        if hasattr(resultat, "serialize"):
+            rader = resultat.serialize().get("diarization", [])
+            segment = [{"start": float(r["start"]), "slut": float(r["end"]),
+                        "talare": str(r["speaker"])} for r in rader]
+        else:
+            segment = [{"start": float(t.start), "slut": float(t.end), "talare": str(s)}
+                       for t, _, s in resultat.itertracks(yield_label=True)]
+    except Exception as e:
+        fel(f"kunde inte läsa diariseringens resultat: {e}")
 
-    print(json.dumps({"segment": segment}), flush=True)
+    svara({"segment": segment})
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException as e:
+        import traceback
+        traceback.print_exc()
+        fel(f"oväntat fel: {type(e).__name__}: {e}")

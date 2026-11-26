@@ -15,6 +15,9 @@ enum Underprocess {
         var kod: Int32
         var ut: Data
         var fel: Data
+        /// Satt när processen dödades av en signal; `kod` är då signalens
+        /// nummer och inte en avslutskod.
+        var signal: Int32? = nil
         var uttext: String { String(data: ut, encoding: .utf8) ?? "" }
         var feltext: String {
             (String(data: fel, encoding: .utf8) ?? "")
@@ -59,7 +62,8 @@ enum Underprocess {
                 try? in_.fileHandleForWriting.close()
             }
         }
-        return Utfall(kod: p.terminationStatus, ut: await utData, fel: await felData)
+        return Utfall(kod: p.terminationStatus, ut: await utData, fel: await felData,
+                      signal: p.terminationReason == .uncaughtSignal ? p.terminationStatus : nil)
     }
 
     /// Startar en färdigförberedd process och väntar in den.
